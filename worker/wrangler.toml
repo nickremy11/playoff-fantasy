@@ -20,6 +20,14 @@ routes = [
 binding    = "PLAYOFF_KV"
 id         = "9b6123ebb4904b338dc17bc74f7b67c3"
 
+# ── D1: the FF Historian account database (sessions, users) + the pool index ──
+# Tables: playoff_pools, playoff_pool_members (schema.sql here, also in
+# sleeper-helper/worker/schema.sql, which owns this database).
+[[d1_databases]]
+binding       = "DB"
+database_name = "sleeper-helper-db"
+database_id   = "7b094e00-d010-43a8-8f1a-047e72901cd8"
+
 # ── Durable Objects ───────────────────────────────────────────────────────────
 [[durable_objects.bindings]]
 name       = "PLAYOFF_ROOM"

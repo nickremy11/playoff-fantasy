@@ -1,5 +1,39 @@
-import { PlayoffRoom } from './room.js';
+import { PlayoffRoom, sanitizeScoring } from './room.js';
 export { PlayoffRoom };
+
+// ── Sign-in ───────────────────────────────────────────────────────────────────
+// The FF Historian account: helper signs people in and sets sh_session on
+// .ffhistorian.com; this worker only reads it from the shared D1 database.
+// Pools work signed out too — then the commissioner code and claim codes are
+// the only identity.
+
+async function getAuthUser(request, env) {
+  const m = (request.headers.get('Cookie') || '').match(/(?:^|;\s*)sh_session=([^;]+)/);
+  if (!m || !env.DB) return null;
+  const row = await env.DB.prepare(
+    `SELECT s.user_id, s.expires_at, u.email, u.name, u.is_admin
+     FROM sessions s JOIN users u ON s.user_id = u.id WHERE s.id = ?`
+  ).bind(m[1]).first().catch(() => null);
+  if (!row || row.expires_at < Date.now()) return null;
+  return { id: row.user_id, email: row.email, name: row.name, isAdmin: !!row.is_admin };
+}
+
+// A Durable Object request carrying who is asking. Client-sent X-PF-* headers
+// are dropped first so nobody can claim to be someone else.
+function doRequest(request, user, body) {
+  const headers = new Headers(request.headers);
+  headers.delete('X-PF-User'); headers.delete('X-PF-Admin');
+  if (user) headers.set('X-PF-User', user.id);
+  if (user?.isAdmin) headers.set('X-PF-Admin', '1');
+  return new Request(request.url, { method: request.method, headers, body });
+}
+
+async function roomSummary(env, roomId) {
+  const stub = env.PLAYOFF_ROOM.get(env.PLAYOFF_ROOM.idFromName(roomId));
+  const r = await stub.fetch(new Request(`http://do/api/playoff/rooms/${roomId}/summary`)).catch(() => null);
+  return r?.ok ? r.json() : null;
+}
+
 
 // ── CORS ──────────────────────────────────────────────────────────────────────
 
@@ -49,9 +83,33 @@ export default {
     const url = new URL(request.url);
     const path = url.pathname;
 
+    const user = await getAuthUser(request, env);
+
     // POST /api/playoff/rooms  — create a new league
     if (path === '/api/playoff/rooms' && request.method === 'POST') {
-      return handleCreateRoom(request, env, origin);
+      return handleCreateRoom(request, env, origin, user);
+    }
+
+    // GET /api/playoff/me  — who is signed in (null when nobody)
+    if (path === '/api/playoff/me' && request.method === 'GET') {
+      return jsonResp({ user: user && { email: user.email, name: user.name, isAdmin: user.isAdmin } }, 200, origin);
+    }
+
+    // GET /api/playoff/my-pools  — pools I created or joined
+    if (path === '/api/playoff/my-pools' && request.method === 'GET') {
+      if (!user) return errResp('Sign in to see your pools', 401, origin);
+      return handleMyPools(env, origin, user);
+    }
+
+    // Site Lead: every pool, and one pool's full state
+    if (path === '/api/playoff/admin/pools' && request.method === 'GET') {
+      if (!user?.isAdmin) return errResp('Site Lead only', 403, origin);
+      return handleAdminPools(env, origin);
+    }
+    const adminMatch = path.match(/^\/api\/playoff\/admin\/pools\/([a-z0-9]+)$/);
+    if (adminMatch && request.method === 'GET') {
+      if (!user?.isAdmin) return errResp('Site Lead only', 403, origin);
+      return handleAdminPool(request, env, origin, user, adminMatch[1]);
     }
 
     // GET /api/playoff/schedule
@@ -67,7 +125,7 @@ export default {
     // /api/playoff/rooms/:id[/action]  — proxy to Durable Object
     const roomMatch = path.match(/^\/api\/playoff\/rooms\/([^/]+)(\/.*)?$/);
     if (roomMatch) {
-      return handleRoomProxy(request, env, origin, roomMatch[1]);
+      return handleRoomProxy(request, env, origin, roomMatch[1], roomMatch[2] || '', user);
     }
 
     return new Response('Not found', { status: 404 });
@@ -76,7 +134,7 @@ export default {
 
 // ── Create Room ───────────────────────────────────────────────────────────────
 
-async function handleCreateRoom(request, env, origin) {
+async function handleCreateRoom(request, env, origin, user) {
   let body;
   try { body = await request.json(); } catch { return errResp('Invalid JSON', 400, origin); }
 
@@ -84,8 +142,8 @@ async function handleCreateRoom(request, env, origin) {
   if (!name || !numTeams || !teamNames || !season) {
     return errResp('Missing required fields: name, numTeams, teamNames, season', 400, origin);
   }
-  if (numTeams < 2 || numTeams > 8) {
-    return errResp('numTeams must be between 2 and 8', 400, origin);
+  if (!Number.isInteger(numTeams) || numTeams < 4 || numTeams > 6) {
+    return errResp('numTeams must be 4, 5 or 6', 400, origin);
   }
   if (!Array.isArray(teamNames) || teamNames.length !== numTeams) {
     return errResp('teamNames must be an array with numTeams entries', 400, origin);
@@ -127,6 +185,9 @@ async function handleCreateRoom(request, env, origin) {
     draftOrder: teamSlots.map((_, i) => i),
     assets,
     picks: [],
+    scoring: sanitizeScoring(body.scoring),
+    ownerUserId: user?.id || null,
+    createdAt: Date.now(),
   };
 
   const doId = env.PLAYOFF_ROOM.idFromName(roomId);
@@ -137,6 +198,14 @@ async function handleCreateRoom(request, env, origin) {
     headers: { 'Content-Type': 'application/json' },
   }));
 
+  // The pool index (My Pools, Site Lead). Guest pools are listed too, owner null.
+  if (env.DB) {
+    await env.DB.prepare(
+      `INSERT INTO playoff_pools (room_id, owner_user_id, name, season, num_teams, created_at) VALUES (?, ?, ?, ?, ?, ?)`
+    ).bind(roomId, room.ownerUserId, room.name, room.season, numTeams, room.createdAt).run()
+      .catch(e => console.log('[playoff] pool index insert failed', e.message));
+  }
+
   return jsonResp({
     roomId,
     commissionerCode,
@@ -146,7 +215,7 @@ async function handleCreateRoom(request, env, origin) {
 
 // ── Room Proxy ────────────────────────────────────────────────────────────────
 
-async function handleRoomProxy(request, env, origin, roomId) {
+async function handleRoomProxy(request, env, origin, roomId, rest, user) {
   const doId = env.PLAYOFF_ROOM.idFromName(roomId);
   const stub = env.PLAYOFF_ROOM.get(doId);
 
@@ -155,7 +224,23 @@ async function handleRoomProxy(request, env, origin, roomId) {
     return stub.fetch(request);
   }
 
-  const resp = await stub.fetch(request);
+  const body = ['GET', 'HEAD'].includes(request.method) ? undefined : await request.text();
+  const resp = await stub.fetch(doRequest(request, user, body));
+
+  // Keep the pool index in step
+  if (resp.ok && env.DB) {
+    if (rest === '/claim' && user) {
+      const res = await resp.clone().json().catch(() => null);
+      if (res) {
+        await env.DB.prepare('DELETE FROM playoff_pool_members WHERE room_id = ? AND user_id = ?').bind(roomId, user.id).run().catch(() => {});
+        await env.DB.prepare('INSERT INTO playoff_pool_members (room_id, user_id, slot_index, joined_at) VALUES (?, ?, ?, ?)')
+          .bind(roomId, user.id, res.slotIndex, Date.now()).run().catch(() => {});
+      }
+    }
+    if (!rest && request.method === 'DELETE') {
+      await env.DB.prepare('UPDATE playoff_pools SET deleted_at = ? WHERE room_id = ?').bind(Date.now(), roomId).run().catch(() => {});
+    }
+  }
 
   // Pass through non-JSON responses (errors, 404, etc.)
   const ct = resp.headers.get('Content-Type') || '';
@@ -168,6 +253,66 @@ async function handleRoomProxy(request, env, origin, roomId) {
 
   const data = await resp.json();
   return jsonResp(data, resp.status, origin);
+}
+
+// ── Pool lists ────────────────────────────────────────────────────────────────
+
+async function handleMyPools(env, origin, user) {
+  const { results } = await env.DB.prepare(
+    `SELECT p.room_id, p.name, p.season, p.num_teams, p.created_at, p.owner_user_id, m.slot_index
+     FROM playoff_pools p LEFT JOIN playoff_pool_members m ON m.room_id = p.room_id AND m.user_id = ?
+     WHERE p.deleted_at IS NULL AND (p.owner_user_id = ? OR m.user_id IS NOT NULL)
+     ORDER BY p.created_at DESC LIMIT 100`
+  ).bind(user.id, user.id).all();
+  const pools = await Promise.all(results.map(async r => {
+    const sum = await roomSummary(env, r.room_id);
+    return {
+      roomId: r.room_id, name: r.name, season: r.season, numTeams: r.num_teams, createdAt: r.created_at,
+      commissioner: r.owner_user_id === user.id, slotIndex: r.slot_index ?? -1,
+      status: sum ? sum.status : 'gone', picks: sum?.picks ?? null, totalPicks: sum?.totalPicks ?? null,
+    };
+  }));
+  return jsonResp({ pools: pools.filter(p => p.status !== 'gone') }, 200, origin);
+}
+
+async function handleAdminPools(env, origin) {
+  const { results } = await env.DB.prepare(
+    `SELECT p.*, u.email AS owner_email,
+       (SELECT COUNT(*) FROM playoff_pool_members m WHERE m.room_id = p.room_id) AS members
+     FROM playoff_pools p LEFT JOIN users u ON u.id = p.owner_user_id
+     ORDER BY p.created_at DESC LIMIT 500`
+  ).all();
+  const pools = await Promise.all(results.map(async r => {
+    const sum = r.deleted_at ? null : await roomSummary(env, r.room_id);
+    return {
+      roomId: r.room_id, name: r.name, season: r.season, numTeams: r.num_teams,
+      createdAt: r.created_at, deletedAt: r.deleted_at, ownerEmail: r.owner_email || null,
+      members: r.members, status: r.deleted_at ? 'deleted' : (sum ? sum.status : 'gone'),
+      picks: sum?.picks ?? null, totalPicks: sum?.totalPicks ?? null, claimed: sum?.claimed ?? null,
+      expiresAt: sum?.expiresAt ?? null,
+    };
+  }));
+  return jsonResp({ pools }, 200, origin);
+}
+
+async function handleAdminPool(request, env, origin, user, roomId) {
+  const stub = env.PLAYOFF_ROOM.get(env.PLAYOFF_ROOM.idFromName(roomId));
+  const resp = await stub.fetch(doRequest(new Request(`http://do/api/playoff/rooms/${roomId}/admin`, { headers: request.headers }), user));
+  if (!resp.ok) return errResp(await resp.text() || 'Room not found', resp.status, origin);
+  const room = await resp.json();
+
+  // Account emails for the commissioner and each claimed team
+  const ids = [...new Set([room.ownerUserId, ...room.teamSlots.map(s => s.userId)].filter(Boolean))];
+  const emails = {};
+  if (ids.length) {
+    const { results } = await env.DB.prepare(
+      `SELECT id, email FROM users WHERE id IN (${ids.map(() => '?').join(',')})`
+    ).bind(...ids).all();
+    for (const r of results) emails[r.id] = r.email;
+  }
+  room.ownerEmail = emails[room.ownerUserId] || null;
+  for (const s of room.teamSlots) s.email = emails[s.userId] || null;
+  return jsonResp(room, 200, origin);
 }
 
 // ── Playoff Schedule ──────────────────────────────────────────────────────────
@@ -292,6 +437,8 @@ async function buildPlayerPool(season, env) {
     const stats = seasonStats[pid] || {};
     const seasonPts = calcFpts(stats, pos);
     const gp = stats.gp || 0;
+    const line = {};
+    for (const k of STAT_KEYS) if (stats[k]) line[k] = Math.round(stats[k] * 10) / 10;
 
     assets.push({
       id: pid,
@@ -301,6 +448,7 @@ async function buildPlayerPool(season, env) {
       age: player.age || null,
       seasonPts: Math.round(seasonPts * 10) / 10,
       gp,
+      stats: line,
       pickedBy: null,
     });
   }
@@ -314,6 +462,9 @@ async function buildPlayerPool(season, env) {
 
   return assets;
 }
+
+// Season stat line kept on every asset (Sleeper names; scoring keys match)
+const STAT_KEYS = ['pass_yd','pass_td','pass_int','rush_yd','rush_td','rec','rec_yd','rec_td','fum_lost'];
 
 function normalizePos(player) {
   const pos = (player.fantasy_positions?.[0] || player.position || '').toUpperCase();
@@ -414,7 +565,7 @@ async function getSeasonStats(season, env) {
   if (cached) return cached;
 
   // Fetch all 18 regular season weeks in parallel
-  const statKeys = ['pass_yd','pass_td','pass_int','rush_yd','rush_td','rec','rec_yd','rec_td','fum_lost','gp'];
+  const statKeys = [...STAT_KEYS, 'gp'];
   const weekFetches = Array.from({ length: 18 }, (_, i) =>
     fetch(`https://api.sleeper.app/v1/stats/nfl/regular/${season}/${i + 1}`)
       .then(r => r.ok ? r.json() : {})

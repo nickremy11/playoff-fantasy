@@ -107,7 +107,21 @@ select.inp { appearance: none; background-image: url("data:image/svg+xml,%3Csvg 
 .banner-back:hover { opacity: 1; }
 .banner h1 { text-transform: uppercase; letter-spacing: 0.04em; text-shadow: none; }
 .btn { border-radius: 6px; }
+.banner-inner { display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
+.pools-list { display: grid; gap: 8px; }
+.pool-item { display: flex; align-items: center; gap: 12px; padding: 10px 12px; border: 1px solid var(--brown-mid); border-radius: 8px; text-decoration: none; color: inherit; }
+.pool-item:hover { border-color: var(--gold); }
+.pool-item .pi-name { font-family: var(--font-head), serif; font-weight: 700; color: var(--cream); flex: 1; }
+.pool-item .pi-meta { font-family: var(--font-body), serif; font-size: 0.85rem; color: var(--brown-light); font-style: italic; text-align: right; }
+.pi-role { font-family: var(--font-display), serif; font-size: 0.5rem; letter-spacing: 0.12em; text-transform: uppercase; padding: 2px 7px; border-radius: 4px; border: 1px solid var(--gold); color: var(--gold); white-space: nowrap; }
+.empty-note { font-family: var(--font-body), serif; font-style: italic; font-size: 0.9rem; color: var(--brown-light); }
+details.scoring-box { margin: 4px 0 8px; border: 1px solid var(--brown-mid); border-radius: 8px; padding: 10px 14px; }
+details.scoring-box summary { cursor: pointer; font-family: var(--font-display), serif; font-size: 0.6rem; letter-spacing: 0.15em; text-transform: uppercase; color: var(--gold); }
+details.scoring-box[open] summary { margin-bottom: 12px; }
+.link-btn { background: none; border: none; color: var(--gold); text-decoration: underline; cursor: pointer; font: inherit; padding: 0; }
 </style>
+<script src="https://helper.ffhistorian.com/shared-auth.js?v=20261124"></script>
+<script src="/scoring.js?v=20261209"></script>
 </head>
 <body>
 <div class="page-wrap">
@@ -118,7 +132,8 @@ select.inp { appearance: none; background-image: url("data:image/svg+xml,%3Csvg 
     <a href="https://ffhistorian.com" class="banner-back">← FF Historian</a>
     <h1>Playoff <span>Pools</span></h1>
     <div class="banner-sub">Draft NFL playoff teams — most points wins</div>
-  </div>
+    </div>
+    <div id="auth-chip" style="flex-shrink:0;"></div>
   </div>
 </header>
 
@@ -132,6 +147,7 @@ select.inp { appearance: none; background-image: url("data:image/svg+xml,%3Csvg 
 
 const API = '/api/playoff';
 const ROOM_ID = new URLSearchParams(location.search).get('room');
+const TEAM_COUNTS = [4, 5, 6];
 
 function esc(s) { return String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }
 function $(id) { return document.getElementById(id); }
@@ -140,8 +156,12 @@ function setApp(html) { document.getElementById('app').innerHTML = html; }
 // ── State ─────────────────────────────────────────────────────────────────────
 
 const S = {
+  name: '',
   numTeams: 4,
   teamNames: ['Team 1', 'Team 2', 'Team 3', 'Team 4'],
+  scoring: { ...PF_DEFAULT_SCORING },
+  user: null,        // {email, name, isAdmin} from /api/playoff/me
+  pools: null,       // My Pools (signed in) or this device's pools (guest); null = loading
 };
 
 // ── Entry ─────────────────────────────────────────────────────────────────────
@@ -151,10 +171,91 @@ if (ROOM_ID) {
 } else {
   renderCreate();
 }
+boot();
+
+// The FF Historian account (same sign-in as every other site). Optional: guests
+// can still create and join pools; signed in, pools follow you to any device.
+async function boot() {
+  try {
+    await SharedAuth.init({ chipContainerId: 'auth-chip', onLogin: reloadUser, onLogout: reloadUser });
+  } catch (_) {}
+  await reloadUser();
+}
+
+async function reloadUser() {
+  try { S.user = (await (await fetch(`${API}/me`, { credentials: 'include' })).json()).user; }
+  catch { S.user = null; }
+  S.pools = null;
+  drawPools();
+  loadPools();
+}
+
+async function loadPools() {
+  try {
+    if (S.user) {
+      const r = await fetch(`${API}/my-pools`, { credentials: 'include' });
+      S.pools = r.ok ? (await r.json()).pools : [];
+    } else {
+      // Guest: pools this browser created or joined
+      const ids = new Set();
+      for (let i = 0; i < localStorage.length; i++) {
+        const m = localStorage.key(i).match(/^pfantasy_([a-z0-9]+)_(commissioner|token)$/);
+        if (m) ids.add(m[1]);
+      }
+      const rows = await Promise.all([...ids].map(async id => {
+        const r = await fetch(`${API}/rooms/${id}/summary`).catch(() => null);
+        if (!r?.ok) return null;
+        const p = await r.json();
+        return { ...p, commissioner: !!localStorage.getItem(`pfantasy_${id}_commissioner`) };
+      }));
+      S.pools = rows.filter(Boolean);
+    }
+  } catch { S.pools = []; }
+  drawPools();
+}
+
+function poolItemHtml(p) {
+  const progress = p.status === 'complete' ? 'Draft complete'
+    : p.picks ? `Drafting · ${p.picks}/${p.totalPicks} picks` : 'Not started';
+  const role = p.commissioner ? 'Commissioner' : 'Team';
+  return `<a class="pool-item" href="/league.html?room=${encodeURIComponent(p.roomId)}">
+    <span class="pi-role">${role}</span>
+    <span class="pi-name">${esc(p.name)}</span>
+    <span class="pi-meta">${esc(p.season)} · ${p.numTeams} teams<br>${progress}</span>
+  </a>`;
+}
+
+function drawPools() {
+  const el = $('my-pools');
+  if (!el) return;
+  const admin = S.user?.isAdmin
+    ? `<div style="margin-top:12px"><a href="/admin.html" class="btn btn-ghost" style="text-decoration:none;display:inline-block">Site Lead: all pools →</a></div>` : '';
+  let body;
+  if (S.pools === null) body = '<div class="empty-note">Loading…</div>';
+  else if (!S.pools.length) body = `<div class="empty-note">${S.user ? 'No pools yet. Create one below, or join one with a code from your commissioner.' : 'No pools on this device yet.'}</div>`;
+  else body = `<div class="pools-list">${S.pools.map(poolItemHtml).join('')}</div>`;
+  const nudge = S.user ? '' : `<div class="card-sub" style="margin:10px 0 0">
+    <button class="link-btn" onclick="SharedAuth.openModal()">Sign in</button> with your FF Historian account to keep your pools on every device — no codes to save.</div>`;
+  el.innerHTML = `<div class="card">
+    <div class="card-title">${S.user ? 'My Pools' : 'Pools on This Device'}</div>
+    ${body}${nudge}${admin}
+  </div>`;
+}
 
 // ═════════════════════════════════════════════════════════════════════════════
 // CREATE FLOW
 // ═════════════════════════════════════════════════════════════════════════════
+
+// Keep what's typed when the form redraws (changing the team count)
+function readForm() {
+  if (!$('lg-name')) return;
+  S.name = $('lg-name').value;
+  for (let i = 0; i < S.numTeams; i++) {
+    const v = $(`tname-${i}`)?.value;
+    if (v != null) S.teamNames[i] = v;
+  }
+  if ($('sc-pass_yd')) S.scoring = pfReadScoringForm('sc');
+}
 
 function renderCreate() {
   // The value is ESPN's season (the year it kicks off): the 2026 season's playoffs
@@ -173,13 +274,15 @@ function renderCreate() {
   ).join('');
 
   setApp(`
+    <div id="my-pools"></div>
+
     <div class="card">
       <div class="card-title">Create a New League</div>
       <div class="card-sub">Commissioner setup — you'll get a shareable link and claim codes for each team.</div>
 
       <div class="field">
         <label class="lbl">League Name</label>
-        <input class="inp" id="lg-name" placeholder="e.g. The Championship Run 2026" />
+        <input class="inp" id="lg-name" value="${esc(S.name)}" placeholder="e.g. The Championship Run 2026" />
       </div>
 
       <div class="row" style="margin-bottom:16px">
@@ -190,13 +293,19 @@ function renderCreate() {
         <div style="flex:1">
           <label class="lbl">Number of Teams</label>
           <select class="inp" id="lg-numteams" onchange="updateNumTeams(this.value)">
-            ${[2,3,4,5,6,7,8].map(n => `<option value="${n}" ${n===S.numTeams?'selected':''}>${n} Teams</option>`).join('')}
+            ${TEAM_COUNTS.map(n => `<option value="${n}" ${n===S.numTeams?'selected':''}>${n} Teams</option>`).join('')}
           </select>
         </div>
       </div>
 
       <label class="lbl">Team Names</label>
       <div class="team-names">${teamRows}</div>
+
+      <details class="scoring-box" style="margin-top:16px">
+        <summary>Scoring <span style="text-transform:none;letter-spacing:0;font-family:var(--font-body),serif;font-style:italic;color:var(--brown-light)">— optional, you can change it later</span></summary>
+        ${pfScoringHtml(S.scoring, { editable: true, prefix: 'sc' })}
+        <div style="margin-top:10px"><button class="link-btn" onclick="resetScoring()">Reset to defaults</button></div>
+      </details>
 
       <hr class="divider" />
       <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center">
@@ -217,33 +326,39 @@ function renderCreate() {
     <div class="rules">
       <div class="rules-title">How It Works</div>
       <ul>
-        <li>Snake draft — 10 picks per team: 2 QB · 3 RB · 3 WR · 2 TE</li>
+        <li>4 to 6 teams · snake draft — 10 picks per team: 2 QB · 3 RB · 3 WR · 2 TE</li>
         <li>Only 1 player per NFL team per fantasy roster</li>
         <li>Players score points across ALL playoff rounds they appear in</li>
-        <li>Scoring: 0.05/pass yd · 6/TD · −2 INT · 0.1/rush+rec yd · 1/rec · 0.75 TEP/rec · −2 fumble lost</li>
+        <li>Scoring is set per pool by its commissioner. Default: ${esc(pfScoringSummary(PF_DEFAULT_SCORING))}</li>
         <li>Most total points after the Super Bowl wins</li>
       </ul>
     </div>
   `);
+  drawPools();
+}
+
+function resetScoring() {
+  readForm();
+  S.scoring = { ...PF_DEFAULT_SCORING };
+  renderCreate();
+  document.querySelector('details.scoring-box').open = true;
 }
 
 function updateNumTeams(val) {
+  readForm();
   const n = parseInt(val, 10);
   S.numTeams = n;
   // Preserve existing names, fill/trim as needed
   while (S.teamNames.length < n) S.teamNames.push(`Team ${S.teamNames.length + 1}`);
   S.teamNames.length = n;
+  const open = document.querySelector('details.scoring-box')?.open;
   renderCreate();
+  if (open) document.querySelector('details.scoring-box').open = true;
 }
 
 async function createLeague() {
-  // Collect current team name inputs
-  for (let i = 0; i < S.numTeams; i++) {
-    const v = $(`tname-${i}`)?.value?.trim();
-    if (v) S.teamNames[i] = v;
-  }
-
-  const name   = $('lg-name')?.value?.trim();
+  readForm();
+  const name   = S.name.trim();
   const season = parseInt($('lg-season')?.value || new Date().getFullYear(), 10);
   const btn    = $('create-btn');
   const st     = $('create-status');
@@ -259,8 +374,9 @@ async function createLeague() {
   try {
     const res = await fetch(`${API}/rooms`, {
       method: 'POST',
+      credentials: 'include',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name, numTeams: S.numTeams, teamNames: S.teamNames, season }),
+      body: JSON.stringify({ name, numTeams: S.numTeams, teamNames: S.teamNames.map(t => t.trim()), season, scoring: S.scoring }),
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || `Error ${res.status}`);
@@ -273,8 +389,10 @@ async function createLeague() {
 }
 
 function joinRoom() {
-  const id = $('join-room')?.value?.trim();
-  if (!id) return;
+  const raw = $('join-room')?.value?.trim();
+  if (!raw) return;
+  // Accept a pasted link as well as a bare room id
+  const id = (raw.match(/[?&]room=([a-z0-9]+)/i) || [])[1] || raw;
   location.href = `/league.html?room=${encodeURIComponent(id)}`;
 }
 
@@ -285,6 +403,9 @@ function renderCodesScreen(res, leagueName) {
   const rows = res.teamSlots.map(s =>
     `<tr><td>${esc(s.name)}</td><td class="code">${esc(s.claimCode)}</td></tr>`
   ).join('');
+  const keepNote = S.user
+    ? 'It\'s also saved to your account — you can open this pool as commissioner from any device.'
+    : 'Save this — it lets you undo picks, change scoring and see all claim codes.';
 
   setApp(`
     <div class="card">
@@ -295,14 +416,12 @@ function renderCodesScreen(res, leagueName) {
       <div class="code-block">${esc(leagueUrl)} <button class="copy-btn" onclick="copyText('${esc(leagueUrl)}')">Copy</button></div>
 
       <label class="lbl" style="margin-top:16px">Commissioner Code</label>
-      <div style="font-family:var(--font-body),serif;font-size:0.88rem;color:var(--parchment);margin-bottom:4px">
-        Save this — it lets you undo picks and see all claim codes.
-      </div>
+      <div style="font-family:var(--font-body),serif;font-size:0.88rem;color:var(--parchment);margin-bottom:4px">${keepNote}</div>
       <div class="code-block">${esc(res.commissionerCode)} <button class="copy-btn" onclick="copyText('${esc(res.commissionerCode)}')">Copy</button></div>
 
       <label class="lbl" style="margin-top:16px">Team Claim Codes</label>
       <div style="font-family:var(--font-body),serif;font-size:0.88rem;color:var(--parchment);margin-bottom:8px">
-        Share each code privately with their team owner.
+        Share each code privately with their team owner. Anyone signed in when they claim keeps their team on every device.
       </div>
       <table class="codes-table">
         <thead><tr><th>Team</th><th>Claim Code</th></tr></thead>
@@ -312,7 +431,7 @@ function renderCodesScreen(res, leagueName) {
       <hr class="divider" />
       <div style="display:flex;gap:10px;flex-wrap:wrap">
         <a href="${esc('/league.html?room=' + res.roomId)}" class="btn" style="text-decoration:none;display:inline-flex;align-items:center;">Enter Draft Room →</a>
-        <button class="btn btn-ghost" onclick="renderCreate()">← New League</button>
+        <button class="btn btn-ghost" onclick="location.href='/'">← Back to Pools</button>
       </div>
     </div>
   `);

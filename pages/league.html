@@ -243,7 +243,15 @@ body { background-color: var(--page); color: var(--ink); font-family: var(--font
 .banner::before { display: none; }
 .banner h1 { text-transform: uppercase; letter-spacing: 0.04em; text-shadow: none; }
 .btn { border-radius: 6px; }
+.scoring-panel { background: var(--card); border: 2px solid var(--edge); border-radius: 10px; color: var(--card-text); padding: 18px 22px; max-width: 900px;
+  --brown-dark: var(--card); --brown-mid: var(--rule-in); --brown-light: var(--card-muted);
+  --cream: var(--card-text); --parchment: var(--card-text2); --gold: var(--card-gold); --gold-light: var(--card-gold); }
+.scoring-note { font-family: var(--font-body), serif; font-style: italic; font-size: 0.9rem; color: var(--brown-light); margin-bottom: 14px; }
+.claim-hint { font-family: var(--font-body), serif; font-size: 0.85rem; color: var(--brown-light); margin-top: 10px; }
+.link-btn { background: none; border: none; color: var(--gold); text-decoration: underline; cursor: pointer; font: inherit; padding: 0; }
 </style>
+<script src="https://helper.ffhistorian.com/shared-auth.js?v=20261124"></script>
+<script src="/scoring.js?v=20261209"></script>
 </head>
 <body>
 <div class="page-wrap">
@@ -255,6 +263,7 @@ body { background-color: var(--page); color: var(--ink); font-family: var(--font
       <h1 id="banner-title">Playoff <span>Fantasy</span></h1>
       <div class="banner-sub" id="banner-sub">Draft · Score · Win</div>
     </div>
+    <div id="auth-chip" style="flex-shrink:0;"></div>
   </div>
 </header>
 
@@ -296,8 +305,14 @@ const D = {
   sessionToken: null,
   slotIndex: -1,
   commissionerCode: null,
+  isCommish: false,   // signed-in commissioner or Site Lead (no code needed)
+  isAdmin: false,
+  codes: null,        // claim codes, when the server says we're the commissioner
+  signedIn: false,
+  scoringEdit: false, // Scoring tab in edit mode
+  scoringDraft: null, // values being edited, kept across live redraws
   ws: null,
-  tab: 'draft',       // 'draft' | 'standings'
+  tab: 'draft',       // 'draft' | 'standings' | 'scoring'
   rightTab: 'board',  // 'board' | 'rosters'
   posFilter: 'ALL',
   sortBy: 'fpg',      // 'fpg' | 'pos' | 'team' | 'name'
@@ -332,11 +347,14 @@ async function initRoom() {
     setApp(errHtml(e)); return;
   }
 
+  // Signed in: the server knows our team and whether we run this pool
+  await loadSession();
+
   $('banner-title').innerHTML = `${esc(D.room.name)} <span style="color:var(--gold-light)">·</span> <span style="font-size:0.7em;color:var(--gold-light)">${D.room.season}</span>`;
   $('banner-sub').textContent = `${D.room.numTeams}-team playoff fantasy draft`;
 
   const isSpectator = localStorage.getItem(`pfantasy_${ROOM_ID}_spectator`) === '1';
-  const hasIdentity = D.sessionToken || D.commissionerCode || isSpectator;
+  const hasIdentity = D.sessionToken || isCommish() || isSpectator;
 
   if (!hasIdentity && D.room.status === 'active') {
     renderClaimForm(); return;
@@ -350,6 +368,42 @@ async function initRoom() {
 
   connectWs();
   renderAll();
+}
+
+function isCommish() { return !!(D.commissionerCode || D.isCommish); }
+
+async function loadSession() {
+  try {
+    const r = await fetch(`${API}/rooms/${ROOM_ID}/session`, { credentials: 'include' });
+    if (!r.ok) return;
+    const ses = await r.json();
+    D.isCommish = !!ses.commissioner;
+    D.isAdmin = !!ses.admin && !ses.owner;
+    D.codes = ses.codes;
+    if (ses.sessionToken) {
+      D.sessionToken = ses.sessionToken;
+      D.slotIndex = ses.slotIndex;
+      localStorage.setItem(`pfantasy_${ROOM_ID}_token`, ses.sessionToken);
+      localStorage.setItem(`pfantasy_${ROOM_ID}_slot`, String(ses.slotIndex));
+    }
+  } catch {}
+}
+
+// Same sign-in as every FF Historian site. Signing in or out changes who we
+// are in this room, so start over.
+(async () => {
+  try {
+    const u = await SharedAuth.init({ chipContainerId: 'auth-chip',
+      onLogin: () => location.reload(), onLogout: () => location.reload() });
+    D.signedIn = !!u;
+    if ($('claim-hint')) $('claim-hint').innerHTML = claimHintHtml();
+  } catch {}
+})();
+
+function claimHintHtml() {
+  return D.signedIn
+    ? 'You\'re signed in — your team will be saved to your account, so you won\'t need the code again.'
+    : '<button class="link-btn" onclick="SharedAuth.openModal()">Sign in</button> first to keep your team on every device.';
 }
 
 // ── Claim ─────────────────────────────────────────────────────────────────────
@@ -368,6 +422,7 @@ function renderClaimForm() {
           <button class="btn" onclick="doClaim()">Join</button>
         </div>
         <div class="status" id="claim-st"></div>
+        <div class="claim-hint" id="claim-hint">${claimHintHtml()}</div>
       </div>
       <div style="text-align:center">
         <button class="btn btn-ghost" onclick="viewSpectator()">View as spectator</button>
@@ -383,7 +438,7 @@ async function doClaim() {
   st.className = 'status'; st.textContent = 'Verifying…';
   try {
     const r = await fetch(`${API}/rooms/${ROOM_ID}/claim`, {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      method: 'POST', credentials: 'include', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ claimCode: code }),
     });
     if (!r.ok) throw new Error(await r.text());
@@ -432,6 +487,7 @@ function showPickError(msg) {
 function renderAll() {
   const room = D.room;
   if (!room) { setApp(loading()); return; }
+  if (D.scoringEdit && $('psc-pass_yd')) D.scoringDraft = pfReadScoringForm('psc');
 
   const n = room.numTeams;
   const totalPicks = n * 10;
@@ -455,10 +511,10 @@ function renderAll() {
 
   const myLabel = mySlot
     ? `<span style="font-family:var(--font-body),serif;font-size:0.85rem;color:var(--brown-light);font-style:italic;"> (${esc(mySlot.name)})</span>`
-    : D.commissionerCode ? `<span style="font-family:var(--font-body),serif;font-size:0.85rem;color:var(--brown-light);font-style:italic;"> (Commissioner)</span>` : '';
+    : isCommish() ? `<span style="font-family:var(--font-body),serif;font-size:0.85rem;color:var(--brown-light);font-style:italic;"> (${D.isAdmin && !D.commissionerCode ? 'Site Lead' : 'Commissioner'})</span>` : '';
 
   const haspicks = room.picks.length > 0;
-  const commBtn = D.commissionerCode ? `
+  const commBtn = isCommish() ? `
     <button class="btn btn-ghost" onclick="showCodesOverlay()">Codes</button>
     ${haspicks ? `<button class="btn btn-ghost" onclick="undoLastPick()">Undo Pick</button>` : ''}
     <button class="btn btn-danger" onclick="deleteRoom()">Delete</button>` : '';
@@ -475,11 +531,14 @@ function renderAll() {
   const tabs = `<div class="top-tabs">
     <button class="top-tab ${D.tab==='draft'?'active':''}" onclick="setTab('draft')">Draft</button>
     <button class="top-tab ${D.tab==='standings'?'active':''}" onclick="setTab('standings')">Standings</button>
+    <button class="top-tab ${D.tab==='scoring'?'active':''}" onclick="setTab('scoring')">Scoring</button>
   </div>`;
 
   let content = '';
   if (D.tab === 'draft') {
     content = renderDraftTab(room, myTurn, onClockSlot, mySlot);
+  } else if (D.tab === 'scoring') {
+    content = renderScoringTab(room);
   } else {
     content = renderStandingsTab(room);
   }
@@ -572,7 +631,7 @@ function renderPlayerPool(room, myTurn, mySlot, myConstraints) {
 
   // Sort
   const sortFn = {
-    fpg:  (a, b) => (b.gp > 0 ? b.seasonPts/b.gp : 0) - (a.gp > 0 ? a.seasonPts/a.gp : 0),
+    fpg:  (a, b) => (pfSeasonPpg(b, room.scoring) ?? -99) - (pfSeasonPpg(a, room.scoring) ?? -99),
     pos:  (a, b) => ['QB','RB','WR','TE'].indexOf(a.position) - ['QB','RB','WR','TE'].indexOf(b.position),
     team: (a, b) => (a.nflTeam||'').localeCompare(b.nflTeam||''),
     name: (a, b) => a.name.localeCompare(b.name),
@@ -582,7 +641,8 @@ function renderPlayerPool(room, myTurn, mySlot, myConstraints) {
   const rows = assets.map(a => {
     const drafted   = a.pickedBy !== null;
     const drafter   = drafted ? room.teamSlots[a.pickedBy]?.name : null;
-    const fpg       = a.gp > 0 ? (a.seasonPts / a.gp).toFixed(1) : '—';
+    const ppg       = pfSeasonPpg(a, room.scoring);
+    const fpg       = ppg == null ? '—' : ppg.toFixed(1);
 
     // Eligibility for MY team
     let ineligible = false;
@@ -753,7 +813,7 @@ function renderStandingsTab(room) {
       if (asset.pickedBy === null) continue;
       const stats = byName[normName(asset.name)];
       if (!stats) continue;
-      const fpts = computeFpts(stats, asset.position);
+      const fpts = computeFpts(stats, asset.position, room.scoring);
       if (!D.playerPts[asset.id]) D.playerPts[asset.id] = 0;
       D.playerPts[asset.id] += fpts;
       if (!D.playerGames[asset.id]) D.playerGames[asset.id] = [];
@@ -899,7 +959,7 @@ function showPlayerDetail(assetId) {
   popup.innerHTML = `<div class="popup-inner">
     <div class="popup-title">${esc(asset.name)}</div>
     <div class="popup-sub">${esc(asset.position)} · ${esc(asset.nflTeam)} · ${esc(room.teamSlots[asset.pickedBy]?.name || '—')}</div>
-    <div class="popup-total">Season avg: ${asset.gp > 0 ? fmt(asset.seasonPts / asset.gp) : '—'} FPts/G &nbsp;&nbsp;|&nbsp;&nbsp; Playoff total: ${fmt(totalPts)} FPts</div>
+    <div class="popup-total">Season avg: ${fmt(pfSeasonPpg(asset, room.scoring) ?? undefined)} FPts/G &nbsp;&nbsp;|&nbsp;&nbsp; Playoff total: ${fmt(totalPts)} FPts</div>
     <table class="stats-table">
       <thead><tr>${headers.map(h => `<th>${esc(h)}</th>`).join('')}</tr></thead>
       <tbody>${statRows}</tbody>
@@ -919,35 +979,56 @@ function normName(n) {
 
 // ── Scoring ───────────────────────────────────────────────────────────────────
 
-function computeFpts(stats, position) {
-  const pass = stats.passing  || {};
-  const rush = stats.rushing  || {};
-  const rec  = stats.receiving || {};
-  const fum  = stats.fumbles   || {};
+function computeFpts(stats, position, scoring) {
+  return pfScoreLine(pfBoxLine(stats), position, scoring);
+}
 
-  const passYds  = parseFloat(pass.passingYards       || 0);
-  const passTds  = parseFloat(pass.passingTouchdowns  || 0);
-  const passInt  = parseFloat(pass.interceptions      || 0);
-  const rushYds  = parseFloat(rush.rushingYards        || 0);
-  const rushTds  = parseFloat(rush.rushingTouchdowns  || 0);
-  const receptions = parseFloat(rec.receptions        || 0);
-  const recYds   = parseFloat(rec.receivingYards      || 0);
-  const recTds   = parseFloat(rec.receivingTouchdowns || 0);
-  const fumsLost = parseFloat(fum.fumblesLost         || 0);
+// ═════════════════════════════════════════════════════════════════════════════
+// SCORING TAB
+// ═════════════════════════════════════════════════════════════════════════════
 
-  const recMult = position === 'TE' ? 1.75 : 1.0;
+function renderScoringTab(room) {
+  const can = isCommish();
+  const editing = can && D.scoringEdit;
+  const table = pfScoringHtml(editing ? (D.scoringDraft || room.scoring) : room.scoring, { editable: editing, prefix: 'psc' });
+  const actions = !can ? ''
+    : editing
+      ? `<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:16px;align-items:center">
+          <button class="btn" onclick="saveScoring()">Save Scoring</button>
+          <button class="btn btn-ghost" onclick="cancelScoring()">Cancel</button>
+          <button class="link-btn" onclick="D.scoringDraft={...PF_DEFAULT_SCORING};renderAll()">Reset to defaults</button>
+          <span class="status" id="sc-st"></span>
+        </div>`
+      : `<div style="margin-top:16px"><button class="btn" onclick="D.scoringEdit=true;D.scoringDraft=null;renderAll()">Edit Scoring</button></div>`;
+  return `<div class="scoring-panel">
+    <div class="scoring-note">${can
+      ? 'As commissioner you can change this any time. Scores are worked out from the box scores, so a change applies to every game, past ones included.'
+      : 'Set by the commissioner.'} Highlighted values differ from the defaults.</div>
+    ${table}
+    ${actions}
+  </div>`;
+}
 
-  return (
-    passYds  * 0.05 +
-    passTds  * 6 +
-    passInt  * -2 +
-    rushYds  * 0.1 +
-    rushTds  * 6 +
-    receptions * recMult +
-    recYds   * 0.1 +
-    recTds   * 6 +
-    fumsLost * -2
-  );
+function cancelScoring() { D.scoringEdit = false; D.scoringDraft = null; renderAll(); }
+
+async function saveScoring() {
+  const scoring = pfReadScoringForm('psc');
+  const st = $('sc-st');
+  if (st) { st.className = 'status'; st.textContent = 'Saving…'; }
+  try {
+    const r = await fetch(`${API}/rooms/${ROOM_ID}/scoring`, {
+      method: 'POST', credentials: 'include', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ commissionerCode: D.commissionerCode, scoring }),
+    });
+    if (!r.ok) throw new Error(r.status === 401 ? 'Only the commissioner can change scoring.' : await r.text());
+    const res = await r.json();
+    D.room.scoring = res.scoring;
+    D.scoringEdit = false; D.scoringDraft = null;
+    renderAll();
+  } catch (e) {
+    const el = $('sc-st');
+    if (el) { el.className = 'status err'; el.textContent = e.message || 'Save failed'; }
+  }
 }
 
 // ── Schedule & Boxscore loading ───────────────────────────────────────────────
@@ -989,32 +1070,36 @@ async function undoLastPick() {
   const label = asset?.name || 'the last pick';
   if (!confirm(`Undo ${label}?`)) return;
   try {
-    await fetch(`${API}/rooms/${ROOM_ID}/undo`, {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
+    const r = await fetch(`${API}/rooms/${ROOM_ID}/undo`, {
+      method: 'POST', credentials: 'include', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ commissionerCode: D.commissionerCode }),
     });
+    if (!r.ok) throw new Error(await r.text());
   } catch (e) { alert('Failed to undo: ' + e.message); }
 }
 
 async function deleteRoom() {
   if (!confirm('Delete this room? This cannot be undone.')) return;
   try {
-    await fetch(`${API}/rooms/${ROOM_ID}`, {
-      method: 'DELETE', headers: { 'Content-Type': 'application/json' },
+    const r = await fetch(`${API}/rooms/${ROOM_ID}`, {
+      method: 'DELETE', credentials: 'include', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ commissionerCode: D.commissionerCode }),
     });
-    setApp('<div class="err-state">Room has been deleted.</div>');
+    if (!r.ok) throw new Error(await r.text());
+    D.ws.onclose = null; D.ws.close();
+    setApp('<div class="err-state">Room has been deleted. <a href="/" style="color:var(--gold-light)">← Playoff Pools</a></div>');
   } catch (e) { alert('Failed to delete: ' + e.message); }
 }
 
 function showCodesOverlay() {
   let slots;
-  try { slots = JSON.parse(localStorage.getItem(`pfantasy_${ROOM_ID}_slots`) || 'null'); } catch {}
+  slots = D.codes;
+  if (!slots) try { slots = JSON.parse(localStorage.getItem(`pfantasy_${ROOM_ID}_slots`) || 'null'); } catch {}
   if (!slots) {
-    alert('Claim codes are only available in the browser where you created the room.'); return;
+    alert('Claim codes are only available in the browser where you created the room, or when you\'re signed in to the account that created it.'); return;
   }
   const rows = slots.map(s =>
-    `<tr><td>${esc(s.name)}</td><td class="code">${esc(s.claimCode)}</td></tr>`
+    `<tr><td>${esc(s.name)}${s.claimed ? ' <span class="badge badge-green">claimed</span>' : ''}</td><td class="code">${esc(s.claimCode)}</td></tr>`
   ).join('');
   const url = `${location.origin}/league.html?room=${ROOM_ID}`;
   const overlay = document.createElement('div');

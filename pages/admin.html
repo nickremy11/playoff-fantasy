@@ -1,0 +1,178 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<link rel="icon" href="https://ffhistorian.com/favicon.svg" type="image/svg+xml" />
+<link rel="icon" href="https://ffhistorian.com/favicon-32.png" type="image/png" sizes="32x32" />
+<link rel="apple-touch-icon" href="https://ffhistorian.com/apple-touch-icon.png" />
+<title>Playoff Pools — Site Lead</title>
+<meta name="robots" content="noindex" />
+<link rel="stylesheet" href="https://helper.ffhistorian.com/shared-styles.css?v=20261122" />
+<script>try{if(/(?:^|; )sh_theme=dark/.test(document.cookie)||localStorage.getItem("sh_theme")==="dark")document.documentElement.setAttribute("data-theme","dark")}catch(e){}</script>
+<style>
+*, *::before, *::after { margin: 0; padding: 0; box-sizing: border-box; }
+body { background-color: var(--page); color: var(--ink); font-family: var(--font-body), Georgia, serif; min-height: 100vh; }
+.banner { background: var(--ink-bg); border-bottom: 6px solid var(--red); }
+.banner-inner { max-width: 1200px; margin: 0 auto; padding: 20px 28px 16px; display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
+.banner-back { font-family: var(--font-display), serif; font-size: 0.55rem; letter-spacing: 0.3em; text-transform: uppercase; color: #f0b93a; text-decoration: none; opacity: 0.75; }
+.banner h1 { font-family: var(--font-display), serif; font-size: clamp(1rem, 2.5vw, 1.6rem); color: #f3e9d2; text-transform: uppercase; letter-spacing: 0.04em; margin-top: 4px; }
+.banner h1 span { color: #f0b93a; }
+.main { max-width: 1200px; margin: 0 auto; padding: 22px 20px 80px; }
+.card { background: var(--card); border: 2px solid var(--edge); border-radius: 10px; color: var(--card-text); padding: 18px 22px; margin-bottom: 18px; }
+.card h2 { font-family: var(--font-display), serif; font-size: 0.8rem; letter-spacing: 0.1em; text-transform: uppercase; color: var(--card-gold); margin-bottom: 10px; }
+.muted { color: var(--card-muted); font-style: italic; font-size: 0.9rem; }
+table { width: 100%; border-collapse: collapse; font-size: 0.9rem; }
+th { font-family: var(--font-display), serif; font-size: 0.5rem; letter-spacing: 0.1em; text-transform: uppercase; color: var(--card-gold); text-align: left; padding: 8px; border-bottom: 2px solid var(--rule-in); white-space: nowrap; }
+td { padding: 8px; border-bottom: 1px solid var(--rule-in); vertical-align: top; }
+tr.click { cursor: pointer; }
+tr.click:hover td { background: rgba(var(--tint), 0.05); }
+tr.sel td { background: rgba(var(--tint), 0.09); }
+.st { font-family: var(--font-display), serif; font-size: 0.5rem; letter-spacing: 0.08em; text-transform: uppercase; padding: 2px 6px; border-radius: 4px; border: 1px solid currentColor; white-space: nowrap; }
+.st-active { color: var(--c-blue); } .st-complete { color: var(--c-green); } .st-deleted, .st-gone { color: var(--c-grey); }
+.code { font-family: var(--font-display), serif; letter-spacing: 0.2em; color: var(--card-gold); }
+.btn { display: inline-block; background: var(--ink-bg); border: 2px solid #dba630; color: #f0b93a; font-family: var(--font-display), serif; font-size: 0.55rem; letter-spacing: 0.15em; text-transform: uppercase; padding: 7px 14px; border-radius: 6px; cursor: pointer; text-decoration: none; }
+.btn-ghost { background: transparent; border-color: var(--rule-in); color: var(--card-muted); }
+.grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 16px; }
+.kv { display: grid; grid-template-columns: 140px 1fr; gap: 4px 10px; font-size: 0.9rem; }
+.kv dt { color: var(--card-muted); }
+.filters { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 12px; }
+.filters input { flex: 1; min-width: 160px; padding: 6px 10px; border: 1px solid var(--rule-in); border-radius: 6px; background: transparent; color: var(--card-text); font: inherit; }
+.roster { font-size: 0.85rem; line-height: 1.5; }
+pre { max-height: 400px; overflow: auto; background: rgba(var(--tint), 0.05); padding: 10px; border-radius: 6px; font-size: 0.75rem; white-space: pre-wrap; word-break: break-all; }
+</style>
+<script src="https://helper.ffhistorian.com/shared-auth.js?v=20261124"></script>
+<script src="/scoring.js?v=20261209"></script>
+</head>
+<body>
+<header class="banner">
+  <div class="banner-inner">
+    <div>
+      <a href="/" class="banner-back">← Playoff Pools</a>
+      <h1>Site Lead · <span>All Pools</span></h1>
+    </div>
+    <div id="auth-chip"></div>
+  </div>
+</header>
+<main class="main" id="app"><div class="card"><div class="muted">Loading…</div></div></main>
+<script>
+'use strict';
+const API = '/api/playoff';
+const A = { pools: [], q: '', showDeleted: false, sel: null, detail: null };
+
+function esc(s) { return String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }
+function setApp(h) { document.getElementById('app').innerHTML = h; }
+function when(ms) { return ms ? new Date(ms).toLocaleString(undefined, { month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit' }) : '—'; }
+
+(async () => {
+  try { await SharedAuth.init({ chipContainerId: 'auth-chip', onLogin: () => location.reload(), onLogout: () => location.reload() }); } catch {}
+  let me = null;
+  try { me = (await (await fetch(`${API}/me`, { credentials: 'include' })).json()).user; } catch {}
+  if (!me) return setApp(`<div class="card"><h2>Sign in</h2><p class="muted">This page is for the Site Lead.</p><p style="margin-top:10px"><button class="btn" onclick="SharedAuth.openModal()">Sign In</button></p></div>`);
+  if (!me.isAdmin) return setApp(`<div class="card"><h2>No access</h2><p class="muted">This page is for the Site Lead only.</p></div>`);
+  await loadPools();
+})();
+
+async function loadPools() {
+  const r = await fetch(`${API}/admin/pools`, { credentials: 'include' });
+  if (!r.ok) return setApp(`<div class="card"><h2>Error</h2><p class="muted">${esc(await r.text())}</p></div>`);
+  A.pools = (await r.json()).pools;
+  draw();
+}
+
+function statusHtml(p) {
+  const label = p.status === 'active' ? (p.picks ? `drafting ${p.picks}/${p.totalPicks}` : 'not started') : p.status;
+  return `<span class="st st-${esc(p.status)}">${esc(label)}</span>`;
+}
+
+function draw() {
+  const q = A.q.trim().toLowerCase();
+  const rows = A.pools.filter(p => (A.showDeleted || !['deleted', 'gone'].includes(p.status)) &&
+    (!q || [p.name, p.roomId, p.ownerEmail, p.season].some(v => String(v || '').toLowerCase().includes(q))));
+  const live = A.pools.filter(p => !['deleted', 'gone'].includes(p.status)).length;
+  setApp(`
+    <div class="card">
+      <h2>Pools (${live} live · ${A.pools.length} total)</h2>
+      <div class="filters">
+        <input placeholder="Search name, room id, commissioner…" value="${esc(A.q)}" oninput="A.q=this.value;draw();this.focus();this.setSelectionRange(this.value.length,this.value.length)" />
+        <label class="muted"><input type="checkbox" ${A.showDeleted ? 'checked' : ''} onchange="A.showDeleted=this.checked;draw()" /> show deleted / expired</label>
+        <button class="btn btn-ghost" onclick="loadPools()">↻ Refresh</button>
+      </div>
+      ${rows.length ? `<div style="overflow-x:auto"><table>
+        <thead><tr><th>Pool</th><th>Season</th><th>Teams</th><th>Commissioner</th><th>Status</th><th>Claimed</th><th>Signed-in</th><th>Created</th></tr></thead>
+        <tbody>${rows.map(p => `<tr class="click${A.sel === p.roomId ? ' sel' : ''}" onclick="openPool('${esc(p.roomId)}')">
+          <td><strong>${esc(p.name)}</strong><br><span class="muted">${esc(p.roomId)}</span></td>
+          <td>${esc(p.season)}</td><td>${p.numTeams}</td>
+          <td>${p.ownerEmail ? esc(p.ownerEmail) : '<span class="muted">guest</span>'}</td>
+          <td>${statusHtml(p)}</td>
+          <td>${p.claimed == null ? '—' : `${p.claimed}/${p.numTeams}`}</td>
+          <td>${p.members}</td>
+          <td>${when(p.createdAt)}</td>
+        </tr>`).join('')}</tbody></table></div>` : '<div class="muted">No pools.</div>'}
+      <p class="muted" style="margin-top:10px">Pools created before Dec 2026 aren't in this list (there was no index then). Open one directly with <code>/league.html?room=ID</code>.</p>
+    </div>
+    <div id="detail">${A.detail ? detailHtml(A.detail) : ''}</div>`);
+}
+
+async function openPool(id) {
+  A.sel = id; A.detail = { loading: true, roomId: id }; draw();
+  const r = await fetch(`${API}/admin/pools/${id}`, { credentials: 'include' });
+  A.detail = r.ok ? await r.json() : { error: (await r.json().catch(() => ({}))).error || `Error ${r.status}`, roomId: id };
+  draw();
+  document.getElementById('detail').scrollIntoView({ behavior: 'smooth' });
+}
+
+function detailHtml(d) {
+  if (d.loading) return `<div class="card"><div class="muted">Loading ${esc(d.roomId)}…</div></div>`;
+  if (d.error) return `<div class="card"><h2>${esc(d.roomId)}</h2><p class="muted">${esc(d.error)} — the pool may have been deleted or expired.</p></div>`;
+  const byId = Object.fromEntries(d.assets.map(a => [a.id, a]));
+  const teams = d.teamSlots.map(s => {
+    const picks = d.picks.filter(p => p.slotIndex === s.index).map(p => byId[p.assetId]);
+    return `<tr>
+      <td><strong>${esc(s.name)}</strong></td>
+      <td class="code">${esc(s.claimCode)}</td>
+      <td>${s.claimed ? 'yes' : '<span class="muted">no</span>'}${s.claimed && !s.hasToken ? ' (no token!)' : ''}</td>
+      <td>${s.email ? esc(s.email) : '<span class="muted">—</span>'}</td>
+      <td class="roster">${picks.map(a => a ? `${esc(a.position)} ${esc(a.name)} <span class="muted">${esc(a.nflTeam)}</span>` : '?').join('<br>') || '<span class="muted">none</span>'}</td>
+    </tr>`;
+  }).join('');
+  const last = d.picks.at(-1);
+  return `<div class="card">
+    <h2>${esc(d.name)}</h2>
+    <div class="grid2">
+      <dl class="kv">
+        <dt>Room id</dt><dd>${esc(d.roomId)}</dd>
+        <dt>Season</dt><dd>${esc(d.season)}</dd>
+        <dt>Status</dt><dd>${esc(d.status)} · ${d.picks.length}/${d.numTeams * 10} picks</dd>
+        <dt>On the clock</dt><dd>${d.status === 'active' ? `pick ${d.currentOverallPick}` : '—'}</dd>
+        <dt>Last pick</dt><dd>${last ? `${esc(byId[last.assetId]?.name || last.assetId)} · ${when(last.timestamp)}` : '—'}</dd>
+        <dt>Player pool</dt><dd>${d.assets.length} players · ${new Set(d.assets.map(a => a.nflTeam)).size} NFL teams</dd>
+      </dl>
+      <dl class="kv">
+        <dt>Commissioner</dt><dd>${d.ownerEmail ? esc(d.ownerEmail) : '<span class="muted">guest (code only)</span>'}</dd>
+        <dt>Commish code</dt><dd class="code">${esc(d.commissionerCode)}</dd>
+        <dt>Created</dt><dd>${when(d.createdAt)}</dd>
+        <dt>Expires</dt><dd>${when(d.expiresAt)}</dd>
+        <dt>Live viewers</dt><dd>${d.connections}</dd>
+      </dl>
+    </div>
+    <p style="margin:14px 0;display:flex;gap:8px;flex-wrap:wrap">
+      <a class="btn" href="/league.html?room=${encodeURIComponent(d.roomId)}" target="_blank" rel="noopener">Open room (as commissioner) ↗</a>
+      <button class="btn btn-ghost" onclick="copyJson()">Copy raw JSON</button>
+    </p>
+    <h2 style="margin-top:8px">Teams</h2>
+    <div style="overflow-x:auto"><table>
+      <thead><tr><th>Team</th><th>Claim code</th><th>Claimed</th><th>Account</th><th>Roster</th></tr></thead>
+      <tbody>${teams}</tbody>
+    </table></div>
+    <h2 style="margin-top:16px">Scoring</h2>
+    ${pfScoringHtml(d.scoring)}
+  </div>`;
+}
+
+function copyJson() {
+  navigator.clipboard.writeText(JSON.stringify(A.detail, null, 2)).then(() => alert('Copied'), () => {});
+}
+</script>
+</body>
+</html>
