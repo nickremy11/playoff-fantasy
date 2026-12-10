@@ -25,6 +25,18 @@ function errResp(msg, status = 400, origin = '') {
   return jsonResp({ error: msg }, status, origin);
 }
 
+// ESPN abbreviation → Sleeper's, where they differ
+const sleeperTeam = abbr => (abbr === 'WSH' ? 'WAS' : abbr);
+
+// ESPN playoff week numbers (4 is the Pro Bowl)
+const PLAYOFF_WEEKS = [
+  [1, 'Wild Card'], [2, 'Divisional'], [3, 'Conference Championship'], [5, 'Super Bowl'],
+];
+
+// `dates` picks the season; ESPN ignores `season` and returns the current one
+const scoreboardUrl = (week, season) =>
+  `https://site.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard?seasontype=3&week=${week}&dates=${encodeURIComponent(season)}`;
+
 // ── Main fetch ────────────────────────────────────────────────────────────────
 
 export default {
@@ -163,15 +175,13 @@ async function handleRoomProxy(request, env, origin, roomId) {
 async function handleSchedule(request, env, origin) {
   const url = new URL(request.url);
   const season = url.searchParams.get('season') || new Date().getFullYear();
-  const cacheKey = `sched_${season}`;
+  const cacheKey = `sched2_${season}`;
 
   const cached = await env.PLAYOFF_KV.get(cacheKey, 'json').catch(() => null);
   if (cached) return jsonResp(cached, 200, origin);
 
-  // Weeks 1-4: Wild Card, Divisional, Conference Championship, Super Bowl
-  const weekNames = ['Wild Card', 'Divisional', 'Conference Championship', 'Super Bowl'];
-  const fetches = [1, 2, 3, 4].map(w =>
-    fetch(`https://site.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard?seasontype=3&week=${w}&season=${season}`)
+  const fetches = PLAYOFF_WEEKS.map(([w]) =>
+    fetch(scoreboardUrl(w, season))
       .then(r => r.ok ? r.json() : { events: [] })
       .catch(() => ({ events: [] }))
   );
@@ -180,7 +190,7 @@ async function handleSchedule(request, env, origin) {
   const games = [];
 
   for (const [i, data] of results.entries()) {
-    const weekName = weekNames[i];
+    const weekName = PLAYOFF_WEEKS[i][1];
     const weekNum = i + 1;
     for (const event of (data.events || [])) {
       const comp = event.competitions?.[0];
@@ -193,8 +203,8 @@ async function handleSchedule(request, env, origin) {
         weekName,
         date: event.date,
         completed: event.status?.type?.completed ?? false,
-        homeTeam: home?.team?.abbreviation,
-        awayTeam: away?.team?.abbreviation,
+        homeTeam: sleeperTeam(home?.team?.abbreviation),
+        awayTeam: sleeperTeam(away?.team?.abbreviation),
         homeScore: home?.score ?? null,
         awayScore: away?.score ?? null,
       });
@@ -217,12 +227,12 @@ async function handleBoxscore(request, env, origin) {
   const eventId = url.searchParams.get('event');
   if (!eventId) return errResp('Missing event ID', 400, origin);
 
-  const cacheKey = `box_${eventId}`;
+  const cacheKey = `box2_${eventId}`;
   const cached = await env.PLAYOFF_KV.get(cacheKey, 'json').catch(() => null);
   if (cached) return jsonResp(cached, 200, origin);
 
   const r = await fetch(
-    `https://site.web.api.espn.com/apis/site/v2/sports/football/nfl/summary?event=${eventId}`
+    `https://site.api.espn.com/apis/site/v2/sports/football/nfl/summary?event=${encodeURIComponent(eventId)}`
   );
   if (!r.ok) return errResp('ESPN fetch failed', 502, origin);
 
@@ -237,7 +247,7 @@ async function handleBoxscore(request, env, origin) {
       const groupName = group.name; // 'passing', 'rushing', 'receiving', 'fumbles'
       const keys = group.keys || [];
       for (const entry of (group.athletes || [])) {
-        const name = entry.athlete?.fullName;
+        const name = entry.athlete?.displayName;
         if (!name) continue;
         if (!playerStats[name]) playerStats[name] = { team: teamAbbr };
         const stats = {};
@@ -330,66 +340,52 @@ function calcFpts(stats, position) {
 // ── ESPN Playoff Teams ────────────────────────────────────────────────────────
 
 async function getPlayoffTeams(season, env) {
-  const cacheKey = `pteams_${season}`;
+  const cacheKey = `pteams2_${season}`;
   const cached = await env.PLAYOFF_KV.get(cacheKey, 'json').catch(() => null);
   if (cached) return cached;
 
-  // Try scoreboard for playoff week 1 (Wild Card)
-  const sbResp = await fetch(
-    `https://site.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard?seasontype=3&week=1&season=${season}`
-  ).catch(() => null);
-
+  // Wild Card (week 1) lists 12 teams; the two top seeds have a bye
+  const teams = new Set();
+  const sbResp = await fetch(scoreboardUrl(1, season)).catch(() => null);
   if (sbResp?.ok) {
     const sbData = await sbResp.json();
-    const teams = new Set();
     for (const event of (sbData.events || [])) {
       for (const comp of (event.competitions || [])) {
         for (const c of (comp.competitors || [])) {
           const abbr = c.team?.abbreviation;
-          if (abbr) teams.add(abbr.toUpperCase());
+          if (abbr && abbr !== 'TBD') teams.add(sleeperTeam(abbr.toUpperCase()));
         }
       }
     }
-    if (teams.size >= 8) {
-      const result = [...teams];
-      // Cache 30 days once we have real games
-      await env.PLAYOFF_KV.put(cacheKey, JSON.stringify(result), { expirationTtl: 86400 * 30 });
-      return result;
-    }
   }
+  const bracketSet = teams.size >= 12;
 
-  // Fall back to standings: top 7 from each conference = 14 playoff teams
+  // Standings give the bye teams, or all seeds 1–7 before the bracket is set
   const stResp = await fetch(
-    `https://site.api.espn.com/apis/site/v2/sports/football/nfl/standings?season=${season}`
+    `https://site.api.espn.com/apis/v2/sports/football/nfl/standings?season=${encodeURIComponent(season)}`
   ).catch(() => null);
 
   if (!stResp?.ok) return [];
 
   const stData = await stResp.json();
-  const playoffTeams = [];
-
   for (const conference of (stData.children || [])) {
-    const teams = [];
     // Standings may be nested by division
     const entries = conference.standings?.entries ||
       (conference.children || []).flatMap(d => d.standings?.entries || []);
-
     for (const entry of entries) {
       const abbr = entry.team?.abbreviation;
-      if (!abbr) continue;
-      const statsMap = {};
-      for (const s of (entry.stats || [])) statsMap[s.name] = s.value;
-      teams.push({ abbr: abbr.toUpperCase(), wins: statsMap.wins || 0 });
+      const seed = entry.stats?.find(s => s.name === 'playoffSeed')?.value;
+      if (abbr && seed >= 1 && seed <= (bracketSet ? 1 : 7)) teams.add(sleeperTeam(abbr.toUpperCase()));
     }
-
-    teams.sort((a, b) => b.wins - a.wins);
-    for (const t of teams.slice(0, 7)) playoffTeams.push(t.abbr);
   }
 
-  // Cache for 1 hour (less reliable estimate before bracket set)
-  if (playoffTeams.length > 0) {
-    await env.PLAYOFF_KV.put(cacheKey, JSON.stringify(playoffTeams), { expirationTtl: 3600 });
-  }
+  const playoffTeams = [...teams];
+  if (playoffTeams.length < 14) return [];
+
+  // Cache 30 days once the bracket is real, 1 hour for the estimate
+  await env.PLAYOFF_KV.put(cacheKey, JSON.stringify(playoffTeams), {
+    expirationTtl: bracketSet ? 86400 * 30 : 3600,
+  });
 
   return playoffTeams;
 }

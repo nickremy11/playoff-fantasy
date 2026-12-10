@@ -1,0 +1,5 @@
+# Cloudflare Pages config: serve pages/, not the repo root.
+# (The API worker has its own config in worker/.)
+name                   = "playoff-fantasy"
+pages_build_output_dir = "pages"
+compatibility_date     = "2024-09-23"

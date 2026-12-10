@@ -747,9 +747,11 @@ function renderStandingsTab(room) {
   for (const game of completedGames) {
     const boxscore = D.boxscores[game.id];
     if (!boxscore) continue;
+    const byName = {};
+    for (const [name, s] of Object.entries(boxscore)) byName[normName(name)] = s;
     for (const asset of room.assets) {
       if (asset.pickedBy === null) continue;
-      const stats = boxscore[asset.name];
+      const stats = byName[normName(asset.name)];
       if (!stats) continue;
       const fpts = computeFpts(stats, asset.position);
       if (!D.playerPts[asset.id]) D.playerPts[asset.id] = 0;
@@ -908,6 +910,11 @@ function showPlayerDetail(assetId) {
   </div>`;
   document.body.appendChild(popup);
   popup.addEventListener('click', e => { if (e.target === popup) popup.remove(); });
+}
+
+// Sleeper and ESPN disagree on punctuation and suffixes ("Kenneth Walker III")
+function normName(n) {
+  return String(n || '').toLowerCase().replace(/[^a-z ]/g, '').replace(/ (jr|sr|ii|iii|iv|v)$/, '').trim();
 }
 
 // ── Scoring ───────────────────────────────────────────────────────────────────
